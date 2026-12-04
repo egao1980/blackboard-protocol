@@ -3,6 +3,16 @@ name: Publish checkout
 on:
   workflow_dispatch:
     inputs:
+      ref:
+        description: "Git ref to publish (empty = the dispatched branch). A branch, tag or full commit SHA (actions/checkout does not take short SHAs)."
+        required: false
+        default: ""
+        type: string
+      systems:
+        description: 'JSON array of systems to publish, e.g. ["blackboard-protocol"] (empty = both)'
+        required: false
+        default: ""
+        type: string
       version:
         description: "OCI tag (empty → .asd :version)"
         required: false
@@ -16,9 +26,11 @@ on:
 
 jobs:
   publish-blackboard:
+    if: inputs.systems == '' || contains(fromJSON(inputs.systems), 'blackboard-protocol')
     uses: egao1980/cl-repository/.github/workflows/publish-source.yml@main
     with:
       system: blackboard-protocol
+      ref: ${{ inputs.ref }}
       version: ${{ inputs.version }}
       packager-version: ${{ inputs.packager_version }}
     permissions:
@@ -29,9 +41,13 @@ jobs:
   # so cl-repo:load-system "capability-protocol" resolves.
   publish-capability:
     needs: publish-blackboard
+    if: >-
+      !cancelled() && needs.publish-blackboard.result != 'failure' &&
+      (inputs.systems == '' || contains(fromJSON(inputs.systems), 'capability-protocol'))
     uses: egao1980/cl-repository/.github/workflows/publish-source.yml@main
     with:
       system: capability-protocol
+      ref: ${{ inputs.ref }}
       version: ${{ inputs.version }}
       packager-version: ${{ inputs.packager_version }}
     permissions:
