@@ -104,6 +104,9 @@
               :reader bb-active-cv)
    (running-workspaces :initform (make-hash-table :test 'eq)
                        :reader bb-running-workspaces)
+   ;; KSAR worker threads not yet joined (guarded by agenda-lock). Lives on
+   ;; the root so a drain after a timed-out drain still joins them.
+   (worker-threads :initform nil :accessor bb-worker-threads)
    (owning-workspace :initform nil :accessor blackboard-owning-workspace)))
 
 (defun make-blackboard (&key (max-concurrency 4))
@@ -126,6 +129,18 @@
 (defun %section-bound-unlocked (bb key)
   (nth-value 1 (gethash key (blackboard-sections bb))))
 
+(defgeneric %lookup-section (bb key)
+  (:documentation "Effective (values VALUE PRESENT-P) of KEY on BB.")
+  (:method ((bb blackboard) key)
+    (bt2:with-lock-held ((blackboard-lock bb))
+      (gethash key (blackboard-sections bb)))))
+
+(defun %merged-write (old found value merge-fn)
+  "New value and change flag. Merge only onto a bound OLD; absent -> bound
+   (even to NIL) is a change, an equal rewrite is not."
+  (let ((new-val (if (and merge-fn found) (funcall merge-fn old value) value)))
+    (values new-val (or (not found) (not (equal old new-val))))))
+
 (defmethod write-section ((bb blackboard) key value &key merge-fn)
   (let ((old nil)
         (found nil)
@@ -133,8 +148,8 @@
         (changed-p nil))
     (bt2:with-lock-held ((blackboard-lock bb))
       (multiple-value-setq (old found) (gethash key (blackboard-sections bb)))
-      (setf new-val (if (and merge-fn found) (funcall merge-fn old value) value)
-            changed-p (not (equal old new-val)))
+      (multiple-value-setq (new-val changed-p)
+        (%merged-write old found value merge-fn))
       (setf (gethash key (blackboard-sections bb)) new-val))
     (when changed-p
       (check-watchers-and-enqueue bb key))

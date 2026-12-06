@@ -110,19 +110,38 @@
              :report "Retry the KSAR handler"
              (go :retry)))))))
 
+(defun %register-ksar-worker (root thread)
+  "Track THREAD on ROOT until a drain joins it; drop dead entries."
+  (bt2:with-lock-held ((bb-agenda-lock root))
+    (setf (bb-worker-threads root)
+          (cons thread (delete-if-not #'bt2:thread-alive-p
+                                      (bb-worker-threads root))))))
+
 (defun spawn-ksar-worker (root ksar)
-  (bt2:make-thread
-   (lambda ()
-     (handler-bind ((ksar-handler-error #'continue))
-       (unwind-protect
-            (run-ksar-handler root ksar)
-         (release-ksar-slot root ksar))))
-   :name (format nil "ksar-~A" (ksar-id ksar))))
+  (let ((thread
+          (bt2:make-thread
+           (lambda ()
+             (handler-bind ((ksar-handler-error #'continue))
+               (unwind-protect
+                    (run-ksar-handler root ksar)
+                 (release-ksar-slot root ksar))))
+           :name (format nil "ksar-~A" (ksar-id ksar)))))
+    (%register-ksar-worker root thread)
+    thread))
 
 (defun %agenda-idle-p (root)
   (bt2:with-lock-held ((bb-agenda-lock root))
     (and (zerop (pqueue-size (bb-agenda root)))
          (zerop (bb-active-count root)))))
+
+(defun %take-idle-workers (root)
+  "If ROOT is idle, detach and return its tracked workers and T. Each has
+   already released its slot, so joining them only waits for thread exit."
+  (bt2:with-lock-held ((bb-agenda-lock root))
+    (if (and (zerop (pqueue-size (bb-agenda root)))
+             (zerop (bb-active-count root)))
+        (values (shiftf (bb-worker-threads root) nil) t)
+        (values nil nil))))
 
 (defun %join-ksar-workers (workers)
   (dolist (th workers)
@@ -134,43 +153,43 @@
   "Run until the root agenda is empty and no KSAR is active.
 
    Continuations are published in `release-ksar-slot`, so idle cannot race a
-   still-running `requeue-ksar`. Join workers before returning so the last
-   unwind-protect is done (covers `wait-until-idle` callers that skip this)."
+   still-running `requeue-ksar`. A normal return joins the workers (on ROOT,
+   including ones left by an earlier timed-out drain). A timeout never waits
+   on a busy worker: workers stay tracked on ROOT and keep releasing their
+   slots, and the next drain joins them."
   (call-with-blackboard-restarts
    (lambda ()
-  (let ((deadline (+ (get-internal-real-time)
-                     (* timeout internal-time-units-per-second)))
-        (workers nil))
-    (unwind-protect
-         (loop
-           (when (>= (get-internal-real-time) deadline)
-             (restart-case
-                 (error 'scheduler-timeout
-                        :message (format nil "agenda=~A active=~A"
-                                         (agenda-size root)
-                                         (bb-active-count root)))
-               (retry ()
-                 :report "Retry waiting for the agenda to drain"
-                 (%invoke-retry))
-               (use-value (value)
-                 :report "Use a supplied return value"
-                 (return-from drain-agenda value))))
-           (loop for ksar = (pop-runnable-ksar root)
-                 while ksar
-                 do (push (spawn-ksar-worker root ksar) workers))
+     (let ((deadline (+ (get-internal-real-time)
+                        (* timeout internal-time-units-per-second))))
+       (loop
+         (when (>= (get-internal-real-time) deadline)
+           (restart-case
+               (error 'scheduler-timeout
+                      :message (format nil "agenda=~A active=~A"
+                                       (agenda-size root)
+                                       (bb-active-count root)))
+             (retry ()
+               :report "Retry waiting for the agenda to drain"
+               (%invoke-retry))
+             (use-value (value)
+               :report "Use a supplied return value"
+               (return-from drain-agenda value))))
+         (loop for ksar = (pop-runnable-ksar root)
+               while ksar
+               do (spawn-ksar-worker root ksar))
+         (multiple-value-bind (workers idle-p) (%take-idle-workers root)
            (cond
-             ((not (%agenda-idle-p root))
+             (idle-p
+              (%join-ksar-workers workers)
+              (when (%agenda-idle-p root)
+                (return nil)))
+             (t
               (bt2:with-lock-held ((bb-agenda-lock root))
                 (unless (and (zerop (pqueue-size (bb-agenda root)))
                              (zerop (bb-active-count root)))
                   (bt2:condition-wait (bb-active-cv root)
                                       (bb-agenda-lock root)
-                                      :timeout 0.05))))
-             (t
-              (setf workers (%join-ksar-workers workers))
-              (when (%agenda-idle-p root)
-                (return)))))
-      (%join-ksar-workers workers))))))
+                                      :timeout 0.05)))))))))))
 
 (defun start-scheduler (bb)
   (let ((root (find-root-bb bb)))

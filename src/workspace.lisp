@@ -29,15 +29,26 @@
         (nth-value 1 (gethash key (cow-overrides bb))))
       (section-bound-p (cow-parent bb) key)))
 
+(defmethod %lookup-section ((bb cow-blackboard) key)
+  (bt2:with-lock-held ((blackboard-lock bb))
+    (multiple-value-bind (val found) (gethash key (cow-overrides bb))
+      (if found
+          (values val t)
+          (%lookup-section (cow-parent bb) key)))))
+
 (defmethod write-section ((bb cow-blackboard) key value &key merge-fn)
   (let ((old nil)
         (found nil)
         (new-val nil)
         (changed-p nil))
     (bt2:with-lock-held ((blackboard-lock bb))
+      ;; Effective value: local override, else inherited (child -> parent
+      ;; lock order, as in READ-SECTION).
       (multiple-value-setq (old found) (gethash key (cow-overrides bb)))
-      (setf new-val (if (and merge-fn found) (funcall merge-fn old value) value)
-            changed-p (not (equal old new-val)))
+      (unless found
+        (multiple-value-setq (old found) (%lookup-section (cow-parent bb) key)))
+      (multiple-value-setq (new-val changed-p)
+        (%merged-write old found value merge-fn))
       (setf (gethash key (cow-overrides bb)) new-val))
     (when changed-p
       (check-watchers-and-enqueue bb key))
