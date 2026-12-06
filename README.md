@@ -30,9 +30,11 @@ Briefs: [`blackboard.md`](https://github.com/egao1980/cl-stack/blob/main/docs/ca
 
 Control path: `write-section` → watchers → KSAR → priority agenda → bounded workers. Continue a workspace with `requeue-ksar` (no trigger-key flicker). A running handler's continuation is published when the serial slot is released — idle is not "queue empty while a handler still has a next step". Handler failure marks the workspace `:failed`. Serial-per-workspace; `max-concurrency` caps parallel *workspaces*. Capabilities are root-global (COW isolates sections, not cap instances) — concurrent workspaces share the same objects.
 
+Sections: binding an absent key (even to NIL) is a change; an equal rewrite is not. In a workspace, `:merge-fn` merges onto the inherited value when there is no local override. `run-scheduler :until-empty t` with a timeout returns without waiting for busy workers; they stay tracked on the root and the next successful drain joins them.
+
 Board persistence is [`blackboard-journal`](https://github.com/egao1980/blackboard-journal) — not a slash system here.
 
-OCI: `ghcr.io/egao1980/cl-systems/blackboard-protocol:0.2.2` · `capability-protocol:0.2.2` (colocated; publish both). Cookbook: [cl-stack/docs/cookbooks/blackboard.md](https://github.com/egao1980/cl-stack/blob/main/docs/cookbooks/blackboard.md).
+OCI: `ghcr.io/egao1980/cl-systems/blackboard-protocol:0.2.5` · `capability-protocol:0.3.0` (colocated; publish both). Cookbook: [cl-stack/docs/cookbooks/blackboard.md](https://github.com/egao1980/cl-stack/blob/main/docs/cookbooks/blackboard.md).
 
 Policy: bind `*policy-chain*` around `invoke-operation` (ordered pre/post interceptors; `log-only` → `enforce`). That GF is the only public invocation path.
 
