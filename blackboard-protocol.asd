@@ -31,6 +31,7 @@
                (:file "capability-package")
                (:file "capability-test")
                (:file "policy-test")
+               (:file "threshold-policy-test")
                (:file "coding-agent-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
