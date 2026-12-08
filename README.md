@@ -34,11 +34,11 @@ Sections: binding an absent key (even to NIL) is a change; an equal rewrite is n
 
 Board persistence is [`blackboard-journal`](https://github.com/egao1980/blackboard-journal) — not a slash system here.
 
-OCI: `ghcr.io/egao1980/cl-systems/blackboard-protocol:0.3.1` · `capability-protocol:0.3.0` (colocated; publish both). No own 0.3.0: that tag holds an old capability-protocol image. Cookbook: [cl-stack/docs/cookbooks/blackboard.md](https://github.com/egao1980/cl-stack/blob/main/docs/cookbooks/blackboard.md).
+OCI: `ghcr.io/egao1980/cl-systems/blackboard-protocol:0.3.1` · `capability-protocol:0.4.0` (colocated; publish both). No own 0.3.0: that tag holds an old capability-protocol image. Cookbook: [cl-stack/docs/cookbooks/blackboard.md](https://github.com/egao1980/cl-stack/blob/main/docs/cookbooks/blackboard.md).
 
 Policy: bind `*policy-chain*` around `invoke-operation` (ordered pre/post interceptors; `log-only` → `enforce`). That GF is the only public invocation path.
 
-`decision-interceptor` thresholds on a named outcome probability, never Jev/Kev concentration. Offline demo:
+`decision-interceptor` thresholds on a named outcome probability, never Jev/Kev concentration. Since capability-protocol 0.4.0 the p-cuts (≥ `deny-at` → deny, ≥ `ask-at` → ask, else allow) are a policy-protocol policy with real thresholds (blackboard-protocol#18); the interceptor chain stays plain control flow. `decision-evidence` on the decision is the policy decision, so `policy-explain` / `policy-proof-text` answer "why was this invocation denied". Thresholds and p compare exactly, as `>=` does on the numbers. Offline demo:
 
 ```bash
 sbcl --load examples/decision-interceptor.lisp

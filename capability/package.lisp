@@ -75,8 +75,10 @@
    #:policy-ask-decision
    #:policy-ask-prompt
    #:invoke-decline
+   #:decision-evidence
    #:decision-interceptor
    #:make-decision-interceptor
+   #:decision-interceptor-policy
    #:decision-interceptor-question-id
    #:decision-interceptor-outcome-key
    #:decision-interceptor-lookup
