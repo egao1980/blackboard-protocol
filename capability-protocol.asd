@@ -1,9 +1,12 @@
 (defsystem "capability-protocol"
-  :version "0.3.0"
+  :version "0.4.0"
   :description "CLOS capability protocol: defcapability / defcatalogue + policy interceptors"
   :author "egao1980"
   :license "MIT"
-  :depends-on ("blackboard-protocol")
+  :depends-on ("blackboard-protocol"
+               (:version "policy-protocol" "0.5.0")
+               (:version "logic-protocol" "0.6.0")
+               (:version "logic-backend-datalog" "0.6.0"))
   :serial t
   :pathname "capability"
   :components ((:file "package")
@@ -22,6 +25,7 @@
   :components ((:file "capability-package")
                (:file "capability-test")
                (:file "policy-test")
+               (:file "threshold-policy-test")
                (:file "demo-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)

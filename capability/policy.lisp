@@ -53,16 +53,20 @@
    (value :initarg :value :reader decision-value :initform nil)
    (args :initarg :args :reader decision-args :initform nil)
    (interceptor :initarg :interceptor :accessor decision-interceptor
-                :initform nil)))
+                :initform nil)
+   (evidence :initarg :evidence :reader decision-evidence :initform nil
+             :documentation "Why: for a DECISION-INTERCEPTOR, the policy-protocol
+DECISION behind KIND (POLICY-EXPLAIN, POLICY-PROOF-TEXT, DECISION-WHY-NOT).")))
 
-(defun make-decision (kind &key reason value args interceptor)
+(defun make-decision (kind &key reason value args interceptor evidence)
   (check-type kind (member :allow :deny :ask :transform :redact :retry :cache :audit))
   (make-instance 'policy-decision
                  :kind kind
                  :reason reason
                  :value value
                  :args args
-                 :interceptor interceptor))
+                 :interceptor interceptor
+                 :evidence evidence))
 
 (defclass policy-chain ()
   ((interceptors :initarg :interceptors :accessor policy-chain-interceptors
