@@ -138,6 +138,21 @@
     (ok (= 2 steps))
     (ok (= 2 (workspace-step-count ws)))))
 
+(deftest max-steps-bounds-watcher-runs
+  (let* ((bb (make-blackboard))
+         (ws (fork-workspace bb "loop" :max-steps 3))
+         (runs 0))
+    (watch (workspace-blackboard ws) :id 'self :requires '(:n)
+                                     :handler (lambda (board ksar)
+                                                (declare (ignore ksar))
+                                                (when (< (incf runs) 200)
+                                                  (write-section board :n (1+ (read-section board :n))))))
+    (write-section (workspace-blackboard ws) :n 0)
+    (drain bb)
+    (ok (= 3 runs) "three handler runs, then the budget stops it")
+    (ok (eq :exhausted (workspace-status ws)))
+    (ok (zerop (agenda-size bb)) "queued KSARs are dropped")))
+
 (deftest requeue-commits-at-release
   (let* ((bb (make-blackboard))
          (ws (fork-workspace bb "commit"))
@@ -195,7 +210,7 @@
     (drain bb)
     (ok (= 1 steps))
     (ok (eq :failed (workspace-status ws)))
-    (ok (consp (read-section bb :errors)))
+    (ok (consp (blackboard-errors bb)))
     (ok (zerop (agenda-size bb)))))
 
 (deftest handler-error-is-recorded-loop-lives
@@ -212,7 +227,27 @@
     (write-section bb :x t)
     (drain bb)
     (ok ok-ran "later KSAR still runs after a handler error")
-    (ok (consp (read-section bb :errors)))))
+    (ok (consp (blackboard-errors bb)))))
+
+(deftest handler-error-log-keeps-user-section
+  ;; Workers are other threads: set the global value, not a LET binding.
+  (let ((bb (make-blackboard))
+        (old *blackboard-error-limit*))
+    (setf *blackboard-error-limit* 3)
+    (unwind-protect
+         (progn
+           (write-section bb :errors "user data")
+           (watch bb :id 'boom :requires '(:x)
+                     :handler (lambda (board ksar)
+                                (declare (ignore board ksar))
+                                (error "x")))
+           (dotimes (i 5)
+             (write-section bb :x i)
+             (drain bb)))
+      (setf *blackboard-error-limit* old))
+    (ok (equal "user data" (read-section bb :errors)))
+    (ok (= 3 (length (blackboard-errors bb))) "the log is capped")
+    (ok (search "x" (getf (first (blackboard-errors bb)) :condition)))))
 
 (deftest ksar-carries-handler-not-root-lookup
   (let* ((bb (make-blackboard))

@@ -128,33 +128,37 @@ DECISION behind KIND (POLICY-EXPLAIN, POLICY-PROOF-TEXT, DECISION-WHY-NOT).")))
                      (list (read *query-io*)))
       value)))
 
-(defun %signal-ask (invocation decision proceed)
-  (restart-case
-      (progn
-        (signal 'policy-ask
-                :invocation invocation
-                :decision decision
-                :prompt (decision-reason decision))
-        ;; Unhandled SIGNAL is not a hard abort — proceed.
+(defun %signal-ask (chain invocation decision proceed)
+  (flet ((deny (reason)
+           (%signal-denied invocation
+                           (make-decision :deny
+                                          :reason (or (decision-reason decision)
+                                                      reason)
+                                          :interceptor (decision-interceptor decision))
+                           proceed)))
+    (restart-case
+        (progn
+          (signal 'policy-ask
+                  :invocation invocation
+                  :decision decision
+                  :prompt (decision-reason decision))
+          ;; Nobody answered: :log-only proceeds, :enforce denies.
+          (if (eq (policy-chain-mode chain) :log-only)
+              (funcall proceed)
+              (deny "approval required; no POLICY-ASK handler answered")))
+      (continue ()
+        :report "Approve the operation"
         (funcall proceed))
-    (continue ()
-      :report "Approve the operation"
-      (funcall proceed))
-    (use-value (value)
-      :report "Supply a result without invoking"
-      :interactive (lambda ()
-                     (format *query-io* "Value to use: ")
-                     (force-output *query-io*)
-                     (list (read *query-io*)))
-      value)
-    (decline ()
-      :report "Decline the operation"
-      (%signal-denied invocation
-                      (make-decision :deny
-                                     :reason (or (decision-reason decision)
-                                                 "declined")
-                                     :interceptor (decision-interceptor decision))
-                      proceed))))
+      (use-value (value)
+        :report "Supply a result without invoking"
+        :interactive (lambda ()
+                       (format *query-io* "Value to use: ")
+                       (force-output *query-io*)
+                       (list (read *query-io*)))
+        value)
+      (decline ()
+        :report "Decline the operation"
+        (deny "declined")))))
 
 (defun %apply-decision (chain invocation decision proceed
                         &key (phase :pre) result retry)
@@ -169,7 +173,7 @@ DECISION behind KIND (POLICY-EXPLAIN, POLICY-PROOF-TEXT, DECISION-WHY-NOT).")))
          (funcall proceed)
          (%signal-denied invocation decision proceed)))
     (:ask
-     (%signal-ask invocation decision proceed))
+     (%signal-ask chain invocation decision proceed))
     ((:transform :redact)
      (ecase phase
        (:pre
@@ -224,6 +228,17 @@ DECISION behind KIND (POLICY-EXPLAIN, POLICY-PROOF-TEXT, DECISION-WHY-NOT).")))
     (run (policy-chain-interceptors chain))))
 
 (defmethod invoke-operation :around ((cap capability) op-name &rest args)
+  (unless (find op-name (capability-operations cap)
+                :key #'capability-operation-name)
+    (restart-case
+        (error 'unknown-operation :capability cap :name op-name
+                                  :message "not a declared operation")
+      (use-value (value)
+        :report "Use a supplied operation result"
+        (return-from invoke-operation value))
+      (skip ()
+        :report "Skip the unknown operation"
+        (return-from invoke-operation nil))))
   (let ((chain *policy-chain*))
     (if (null chain)
         (call-next-method)

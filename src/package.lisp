@@ -106,6 +106,8 @@
    #:register-ks
    #:unregister-ks
    #:get-ks
-   #:list-ks))
+   #:list-ks
+   #:blackboard-errors
+   #:*blackboard-error-limit*))
 
 (in-package #:blackboard-protocol)

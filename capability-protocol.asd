@@ -1,5 +1,5 @@
 (defsystem "capability-protocol"
-  :version "0.4.0"
+  :version "0.5.0"
   :description "CLOS capability protocol: defcapability / defcatalogue + policy interceptors"
   :author "Nikolai Matiushev"
   :license "MIT"

@@ -151,18 +151,52 @@
     (ok (equal '((write-file :promotion)) seen))
     (ok (find :audit (policy-chain-log chain) :key #'decision-kind))))
 
-(deftest unhandled-ask-is-not-a-hard-abort
+(deftest unhandled-ask-in-log-only-proceeds
   (let* ((i (make-interceptor
              :name :ask
              :pre (lambda (inv)
                     (declare (ignore inv))
                     (make-decision :ask :reason "approve?"))))
-         (chain (make-policy-chain :interceptors (list i)))
+         (chain (make-policy-chain :mode :log-only :interceptors (list i)))
          (cap (make-instance 'mock-fs)))
     (with-policy-chain chain
       (ok (equal "a" (invoke-operation cap 'write-file "a" "ok"))))
     (ok (equal "ok" (gethash "a" (mock-files cap))))
     (ok (find :ask (policy-chain-log chain) :key #'decision-kind))))
+
+(deftest unhandled-ask-in-enforce-denies
+  (let* ((i (make-interceptor
+             :name :ask
+             :pre (lambda (inv)
+                    (declare (ignore inv))
+                    (make-decision :ask :reason "approve?"))))
+         (chain (make-policy-chain :mode :enforce :interceptors (list i)))
+         (cap (make-instance 'mock-fs)))
+    (with-policy-chain chain
+      (ok (signals (invoke-operation cap 'write-file "a" "ok")
+                   'policy-denied)))
+    (ok (null (gethash "a" (mock-files cap))))
+    (ok (find :ask (policy-chain-log chain) :key #'decision-kind))))
+
+(defclass other-fs (mock-fs) ())
+
+(deftest undeclared-operation-is-unknown-before-interceptors
+  (let* ((seen nil)
+         (i (make-interceptor
+             :name :probe
+             :pre (lambda (inv)
+                    (push (invocation-operation inv) seen)
+                    nil)))
+         (chain (make-policy-chain :interceptors (list i)))
+         (cap (make-instance 'mock-fs)))
+    (with-policy-chain chain
+      (ok (signals (invoke-operation cap 'cl:change-class 'other-fs)
+                   'unknown-operation)))
+    (ok (signals (invoke-operation cap 'cl:change-class 'other-fs)
+                 'unknown-operation)
+        "also without a chain")
+    (ok (eq 'mock-fs (class-name (class-of cap))))
+    (ok (null seen) "no interceptor saw the undeclared operation")))
 
 (deftest ask-use-value-restart
   (let* ((i (make-interceptor
@@ -248,7 +282,8 @@
          (chain (make-policy-chain :interceptors (list i)))
          (cap (make-instance 'mock-fs)))
     (with-policy-chain chain
-      (ok (equal "a" (invoke-operation cap 'write-file "a" "ok"))))
+      (handler-bind ((policy-ask #'continue))
+        (ok (equal "a" (invoke-operation cap 'write-file "a" "ok")))))
     (ok (find :ask (policy-chain-log chain) :key #'decision-kind))))
 
 (deftest decision-interceptor-allow-low-p

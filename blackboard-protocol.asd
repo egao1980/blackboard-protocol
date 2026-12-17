@@ -1,5 +1,5 @@
 (defsystem "blackboard-protocol"
-  :version "0.3.1"
+  :version "0.4.0"
   :description "AI-agnostic KSAR blackboard + COW workspaces for cl-stack"
   :author "Nikolai Matiushev"
   :license "MIT"
