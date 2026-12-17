@@ -8,6 +8,10 @@
    (max-steps :initarg :max-steps :reader workspace-max-steps :initform nil)
    (step-count :initform 0 :accessor workspace-step-count)))
 
+(defvar *cow-removed* (make-symbol "REMOVED")
+  "Override value for a section REMOVE-SECTION dropped in a workspace: hides
+   the inherited value and is applied to the parent on merge.")
+
 (defclass cow-blackboard (blackboard)
   ((parent-bb :initarg :parent-bb :reader cow-parent)
    (overrides :initform (make-hash-table :test 'eq) :reader cow-overrides)
@@ -20,21 +24,24 @@
 (defmethod read-section ((bb cow-blackboard) key &key default)
   (bt2:with-lock-held ((blackboard-lock bb))
     (multiple-value-bind (val found) (gethash key (cow-overrides bb))
-      (if found
-          val
-          (read-section (cow-parent bb) key :default default)))))
+      (cond ((not found) (read-section (cow-parent bb) key :default default))
+            ((eq val *cow-removed*) default)
+            (t val)))))
 
 (defmethod section-bound-p ((bb cow-blackboard) key)
-  (or (bt2:with-lock-held ((blackboard-lock bb))
-        (nth-value 1 (gethash key (cow-overrides bb))))
-      (section-bound-p (cow-parent bb) key)))
+  (multiple-value-bind (val found)
+      (bt2:with-lock-held ((blackboard-lock bb))
+        (gethash key (cow-overrides bb)))
+    (if found
+        (not (eq val *cow-removed*))
+        (section-bound-p (cow-parent bb) key))))
 
 (defmethod %lookup-section ((bb cow-blackboard) key)
   (bt2:with-lock-held ((blackboard-lock bb))
     (multiple-value-bind (val found) (gethash key (cow-overrides bb))
-      (if found
-          (values val t)
-          (%lookup-section (cow-parent bb) key)))))
+      (cond ((not found) (%lookup-section (cow-parent bb) key))
+            ((eq val *cow-removed*) (values nil nil))
+            (t (values val t))))))
 
 (defmethod write-section ((bb cow-blackboard) key value &key merge-fn)
   (let ((old nil)
@@ -45,8 +52,10 @@
       ;; Effective value: local override, else inherited (child -> parent
       ;; lock order, as in READ-SECTION).
       (multiple-value-setq (old found) (gethash key (cow-overrides bb)))
-      (unless found
-        (multiple-value-setq (old found) (%lookup-section (cow-parent bb) key)))
+      (cond ((not found)
+             (multiple-value-setq (old found) (%lookup-section (cow-parent bb) key)))
+            ((eq old *cow-removed*)
+             (setf old nil found nil)))
       (multiple-value-setq (new-val changed-p)
         (%merged-write old found value merge-fn))
       (setf (gethash key (cow-overrides bb)) new-val))
@@ -56,15 +65,16 @@
 
 (defmethod remove-section ((bb cow-blackboard) key)
   (bt2:with-lock-held ((blackboard-lock bb))
-    (remhash key (cow-overrides bb)))
+    (setf (gethash key (cow-overrides bb)) *cow-removed*))
   key)
 
 (defmethod list-sections ((bb cow-blackboard))
   (let ((keys (list-sections (cow-parent bb))))
     (bt2:with-lock-held ((blackboard-lock bb))
       (maphash (lambda (k v)
-                 (declare (ignore v))
-                 (pushnew k keys))
+                 (if (eq v *cow-removed*)
+                     (setf keys (delete k keys))
+                     (pushnew k keys)))
                (cow-overrides bb)))
     keys))
 
@@ -105,10 +115,16 @@
 (defun %merge-pairs (ws strategy)
   (let* ((cow (workspace-blackboard ws))
          (parent (cow-parent cow))
-         (pairs nil))
+         (pairs nil)
+         (removed nil))
     (bt2:with-lock-held ((blackboard-lock cow))
-      (maphash (lambda (k v) (push (cons k v) pairs))
+      (maphash (lambda (k v)
+                 (if (eq v *cow-removed*)
+                     (push k removed)
+                     (push (cons k v) pairs)))
                (cow-overrides cow)))
+    (dolist (key removed)
+      (remove-section parent key))
     (ecase strategy
       (:overwrite
        (dolist (pair (nreverse pairs))
@@ -132,20 +148,20 @@
              (if (and (section-bound-p parent key)
                       (not (equal parent-val child)))
                  (let ((decision
-                        (restart-case
-                            (error 'workspace-merge-conflict
-                                   :key key
-                                   :parent-value parent-val
-                                   :child-value child)
-                          (use-parent ()
-                            :report "Keep the parent value"
-                            :parent)
-                          (use-child ()
-                            :report "Overwrite with the child value"
-                            :child)
-                          (use-value (value)
-                            :report "Use a supplied section value"
-                            (cons :value value)))))
+                         (restart-case
+                             (error 'workspace-merge-conflict
+                                    :key key
+                                    :parent-value parent-val
+                                    :child-value child)
+                           (use-parent ()
+                             :report "Keep the parent value"
+                             :parent)
+                           (use-child ()
+                             :report "Overwrite with the child value"
+                             :child)
+                           (use-value (value)
+                             :report "Use a supplied section value"
+                             (cons :value value)))))
                    (push (list key child decision) resolved))
                  (push (list key child (cons :value child)) resolved))))
          (dolist (item (nreverse resolved))
@@ -166,6 +182,15 @@
   (let ((cow (workspace-blackboard ws)))
     (unless (typep cow 'cow-blackboard)
       (error 'workspace-error :message "not a COW workspace"))
+    (let ((status (workspace-status ws)))
+      (when (member status '(:failed :cancelled :discarded :exhausted))
+        (restart-case
+            (error 'workspace-error
+                   :message (format nil "workspace ~S is ~(~A~); not merged"
+                                    (workspace-name ws) status))
+          (continue ()
+            :report "Merge the stopped workspace anyway"
+            nil))))
     (%merge-pairs ws strategy)
     (setf (workspace-status ws) :completed)
     ws))

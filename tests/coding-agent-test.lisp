@@ -124,13 +124,13 @@
             (format nil "job-a trace ~s status ~s errors ~s"
                     (read-section (workspace-blackboard a) :trace)
                     (workspace-status a)
-                    (read-section bb :errors :default nil)))
+                    (blackboard-errors bb)))
         (ok (equal '(:edit :test :done)
                    (read-section (workspace-blackboard b) :trace))
             (format nil "job-b trace ~s status ~s errors ~s"
                     (read-section (workspace-blackboard b) :trace)
                     (workspace-status b)
-                    (read-section bb :errors :default nil)))))))
+                    (blackboard-errors bb)))))))
 
 (deftest coding-agent-cancel-sticks
   (let* ((bb (make-blackboard))

@@ -107,6 +107,7 @@
    ;; KSAR worker threads not yet joined (guarded by agenda-lock). Lives on
    ;; the root so a drain after a timed-out drain still joins them.
    (worker-threads :initform nil :accessor bb-worker-threads)
+   (errors :initform nil :accessor %bb-errors)
    (owning-workspace :initform nil :accessor blackboard-owning-workspace)))
 
 (defun make-blackboard (&key (max-concurrency 4))
@@ -264,13 +265,29 @@
     (bt2:with-lock-held ((bb-agenda-lock root))
       (pqueue-size (bb-agenda root)))))
 
+(defvar *blackboard-error-limit* 100
+  "Most handler errors kept in a root blackboard's log (NIL: no limit).")
+
 (defun record-bb-error (bb ksar condition)
+  "Push an entry on the root's error log (not a section), newest first,
+   keeping at most *BLACKBOARD-ERROR-LIMIT* entries."
   (let ((entry (list :time (get-universal-time)
                      :condition (format nil "~A" condition)
                      :type (type-of condition)
                      :ksar-id (and ksar (ksar-id ksar))
                      :watcher-id (and ksar (ksar-watcher-id ksar))))
-        (root (find-root-bb bb)))
+        (root (find-root-bb bb))
+        (limit *blackboard-error-limit*))
     (ignore-errors
       (bt2:with-lock-held ((blackboard-lock root))
-        (push entry (gethash :errors (blackboard-sections root)))))))
+        (let ((log (cons entry (%bb-errors root))))
+          (when (and limit (> (length log) limit))
+            (setf log (subseq log 0 limit)))
+          (setf (%bb-errors root) log))))))
+
+(defun blackboard-errors (bb)
+  "Handler errors recorded on BB's root, newest first: plists with :TIME,
+   :CONDITION (its printed text), :TYPE, :KSAR-ID and :WATCHER-ID."
+  (let ((root (find-root-bb bb)))
+    (bt2:with-lock-held ((blackboard-lock root))
+      (copy-list (%bb-errors root)))))

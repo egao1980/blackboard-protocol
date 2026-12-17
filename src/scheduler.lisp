@@ -4,7 +4,8 @@
   (or (ksar-workspace ksar) (ksar-blackboard ksar)))
 
 (defun workspace-stopped-p (ws)
-  (and ws (member (workspace-status ws) '(:cancelled :discarded :failed))))
+  (and ws (member (workspace-status ws)
+                  '(:cancelled :discarded :failed :exhausted))))
 
 (defgeneric requeue-ksar (bb ksar &key workspace))
 
@@ -20,8 +21,20 @@
 
 (defun %requeue-blocked-p (ws)
   (or (workspace-stopped-p ws)
-      (and ws (workspace-max-steps ws)
-           (>= (workspace-step-count ws) (workspace-max-steps ws)))))
+      (%step-budget-spent-p ws)))
+
+(defun %step-budget-spent-p (ws)
+  (and ws (workspace-max-steps ws)
+       (>= (workspace-step-count ws) (workspace-max-steps ws))))
+
+(defun %exhaust-workspace (root ws)
+  "WS used its :MAX-STEPS: mark it :EXHAUSTED and drop its queued KSARs."
+  (when (eq (workspace-status ws) :active)
+    (setf (workspace-status ws) :exhausted))
+  (bt2:with-lock-held ((bb-agenda-lock root))
+    (pqueue-delete-if (bb-agenda root)
+                      (lambda (k) (eq (ksar-workspace k) ws)))
+    (bt2:condition-notify (bb-active-cv root))))
 
 (defmethod requeue-ksar ((bb blackboard) ksar &key workspace)
   "Continue KSAR. If it is the running slot, stash the next KSAR and publish
@@ -82,6 +95,11 @@
         (handler (ksar-handler ksar))
         (last-cause nil))
     (when (workspace-stopped-p ws)
+      (setf (ksar-status ksar) :failed)
+      (return-from run-ksar-handler nil))
+    (when (%step-budget-spent-p ws)
+      ;; Watcher-triggered KSARs count against :MAX-STEPS too.
+      (%exhaust-workspace root ws)
       (setf (ksar-status ksar) :failed)
       (return-from run-ksar-handler nil))
     (when ws

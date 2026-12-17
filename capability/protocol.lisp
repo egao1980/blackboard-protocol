@@ -27,8 +27,10 @@ Interceptors switch on this — model / tool / retrieval / ingest / promotion.")
 
 (defgeneric invoke-operation (cap op-name &rest args)
   (:documentation "Portable dynamic dispatch: look up OP-NAME as a GF and apply.
-No SBCL eql-specializer / find-method. This GF is the only public invocation
-path — policy interceptors wrap it via *POLICY-CHAIN*."))
+No SBCL eql-specializer / find-method. OP-NAME must be one of
+(CAPABILITY-OPERATIONS CAP), else UNKNOWN-OPERATION (before any interceptor).
+Policy interceptors (*POLICY-CHAIN*) see only calls made through this GF:
+calling an operation GF directly skips the chain."))
 
 (defmethod invoke-operation ((cap capability) op-name &rest args)
   (let ((fn (and (symbolp op-name)

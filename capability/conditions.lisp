@@ -55,7 +55,9 @@
                            (let ((d (policy-ask-decision c)))
                              (and d (decision-reason d))))))))
   (:documentation
-   "Non-error control condition (like MCP-INPUT-REQUIRED). Unhandled SIGNAL proceeds."))
+   "Non-error control condition (like MCP-INPUT-REQUIRED). A handler answers it
+with CONTINUE (approve), USE-VALUE or DECLINE. Unanswered: the operation is
+denied (POLICY-DENIED) in :ENFORCE mode and proceeds in :LOG-ONLY mode."))
 
 (defun invoke-decline (&optional condition)
   (let ((r (find-restart 'decline condition)))
