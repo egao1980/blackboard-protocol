@@ -18,7 +18,7 @@
   :in-order-to ((test-op (test-op "blackboard-protocol/tests"))))
 
 (defsystem "blackboard-protocol/tests"
-  :depends-on ("blackboard-protocol" "capability-protocol" "rove")
+  :depends-on ("blackboard-protocol" "capability-protocol" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
