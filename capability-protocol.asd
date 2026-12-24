@@ -19,7 +19,7 @@
   :in-order-to ((test-op (test-op "capability-protocol/tests"))))
 
 (defsystem "capability-protocol/tests"
-  :depends-on ("capability-protocol" "rove")
+  :depends-on ("capability-protocol" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "capability-package")
