@@ -4,17 +4,20 @@
 ;;; derived "confidence" concentration. Thresholds are p-cuts on a named
 ;;; outcome key. Journal via ON-DECIDE.
 
+(defun %mass-entry (mass key)
+  "KEY's (key . p) in MASS (alist), or NIL."
+  (check-type mass list)
+  (or (assoc key mass :test #'eql)
+      (assoc key mass :test #'equal)))
+
 (defun mass-probability (mass key)
   "P(KEY) from MASS (alist). Missing key → 0. Signals if a p is non-finite."
-  (check-type mass list)
-  (let ((pair (assoc key mass :test #'eql)))
-    (unless pair
-      (setf pair (assoc key mass :test #'equal)))
-    (let ((p (if pair (cdr pair) 0)))
-      (unless (and (realp p) (not (complexp p)))
-        (error 'capability-error
-               :message (format nil "mass probability for ~s is not real: ~s" key p)))
-      (float p 1d0))))
+  (let* ((pair (%mass-entry mass key))
+         (p (if pair (cdr pair) 0)))
+    (unless (and (realp p) (not (complexp p)))
+      (error 'capability-error
+             :message (format nil "mass probability for ~s is not real: ~s" key p)))
+    (float p 1d0)))
 
 (defun %threshold-policy (deny-at ask-at)
   "The p-cuts as a policy-protocol policy (blackboard-protocol#18): forbid
@@ -69,6 +72,8 @@ Datalog one, so evaluating needs no backend bound."
     Act on P(OUTCOME-KEY): ≥ DENY-AT → :deny, ≥ ASK-AT → :ask, else :allow,
     decided by a policy-protocol policy; the decision's DECISION-EVIDENCE
     is that policy's decision (POLICY-EXPLAIN, POLICY-PROOF-TEXT).
+    A mass without OUTCOME-KEY (NIL too) → :deny, with no evidence;
+    ON-DECIDE then gets :PROBABILITY NIL.
     Concentration / Jev confidence is not an input."))
 
 (defmethod initialize-instance :after ((i decision-interceptor) &key)
@@ -100,19 +105,20 @@ Datalog one, so evaluating needs no backend bound."
   (multiple-value-bind (mass model)
       (%lookup-mass interceptor invocation)
     (let* ((key (decision-interceptor-outcome-key interceptor))
-           (p (mass-probability mass key))
-           (evidence (%threshold-decision (decision-interceptor-policy interceptor) p))
-           (kind (%decision-kind evidence))
-           (reason (format nil "p(~s)=~,4f question=~s model=~s"
-                           key p
-                           (decision-interceptor-question-id interceptor)
-                           model))
+           (question (decision-interceptor-question-id interceptor))
+           ;; No entry for the outcome: nothing to decide on, so refuse.
+           (p (and (%mass-entry mass key) (mass-probability mass key)))
+           (evidence (and p (%threshold-decision (decision-interceptor-policy interceptor) p)))
+           (kind (if p (%decision-kind evidence) :deny))
+           (reason (if p
+                       (format nil "p(~s)=~,4f question=~s model=~s" key p question model)
+                       (format nil "no p(~s) question=~s model=~s" key question model)))
            (decision (make-decision kind :reason reason :evidence evidence)))
       (let ((hook (decision-interceptor-on-decide interceptor)))
         (when hook
           (funcall hook :kind kind :mass mass :probability p
                         :model model
-                        :question-id (decision-interceptor-question-id interceptor)
+                        :question-id question
                         :outcome-key key
                         :deny-at (decision-interceptor-deny-at interceptor)
                         :ask-at (decision-interceptor-ask-at interceptor)

@@ -10,14 +10,17 @@
 (defgeneric requeue-ksar (bb ksar &key workspace))
 
 (defun %make-continuation-ksar (ksar ws handler-bb)
-  (make-ksar :watcher-id (ksar-watcher-id ksar)
-             :workspace ws
-             :blackboard handler-bb
-             :handler (ksar-handler ksar)
-             :triggered-key :requeue
-             :priority (ksar-priority ksar)
-             :context (ksar-context ksar)
-             :step (1+ (or (ksar-step ksar) 0))))
+  (let ((next (make-ksar :watcher-id (ksar-watcher-id ksar)
+                         :workspace ws
+                         :blackboard handler-bb
+                         :handler (ksar-handler ksar)
+                         :triggered-key :requeue
+                         :priority (ksar-priority ksar)
+                         :context (ksar-context ksar)
+                         :step (1+ (or (ksar-step ksar) 0)))))
+    (setf (ksar-dynamic-values next)
+          (%merge-dynamic-values (ksar-dynamic-values next) (ksar-dynamic-values ksar)))
+    next))
 
 (defun %requeue-blocked-p (ws)
   (or (workspace-stopped-p ws)
@@ -135,15 +138,19 @@
           (cons thread (delete-if-not #'bt2:thread-alive-p
                                       (bb-worker-threads root))))))
 
-(defun spawn-ksar-worker (root ksar)
-  (let ((thread
-          (bt2:make-thread
-           (lambda ()
-             (handler-bind ((ksar-handler-error #'continue))
-               (unwind-protect
-                    (run-ksar-handler root ksar)
-                 (release-ksar-slot root ksar))))
-           :name (format nil "ksar-~A" (ksar-id ksar)))))
+(defun spawn-ksar-worker (root ksar &optional (scheduler-values (%dynamic-values)))
+  "Run KSAR on its own thread, with the *KSAR-DYNAMIC-VARIABLES* it carries;
+SCHEDULER-VALUES fill in the ones it has no value for."
+  (let* ((values (%merge-dynamic-values (ksar-dynamic-values ksar) scheduler-values))
+         (thread
+           (bt2:make-thread
+            (lambda ()
+              (progv (mapcar #'car values) (mapcar #'cdr values)
+                (handler-bind ((ksar-handler-error #'continue))
+                  (unwind-protect
+                       (run-ksar-handler root ksar)
+                    (release-ksar-slot root ksar)))))
+            :name (format nil "ksar-~A" (ksar-id ksar)))))
     (%register-ksar-worker root thread)
     thread))
 
@@ -210,7 +217,7 @@
                                       :timeout 0.05)))))))))))
 
 (defun start-scheduler (bb)
-  (let ((root (find-root-bb bb)))
+  (let ((root (find-root-bb bb)) (scheduler-values (%dynamic-values)))
     (when (scheduler-running-p root)
       (return-from start-scheduler root))
     (setf (scheduler-running-p root) t)
@@ -225,7 +232,7 @@
                  (restart-case
                      (let ((ksar (pop-runnable-ksar root)))
                        (if ksar
-                           (spawn-ksar-worker root ksar)
+                           (spawn-ksar-worker root ksar scheduler-values)
                            (bt2:with-lock-held ((bb-agenda-lock root))
                              (unless (scheduler-running-p root)
                                (return))
