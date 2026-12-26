@@ -1,9 +1,9 @@
 (defsystem "capability-protocol"
-  :version "0.5.0"
+  :version "0.6.0"
   :description "CLOS capability protocol: defcapability / defcatalogue + policy interceptors"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("blackboard-protocol"
+  :depends-on ((:version "blackboard-protocol" "0.5.0")
                (:version "policy-protocol" "0.5.0")
                (:version "logic-protocol" "0.6.0")
                (:version "logic-backend-datalog" "0.6.0"))
@@ -25,6 +25,7 @@
   :components ((:file "capability-package")
                (:file "capability-test")
                (:file "policy-test")
+               (:file "refusal-test")
                (:file "threshold-policy-test")
                (:file "demo-test"))
   :perform (test-op (o c)

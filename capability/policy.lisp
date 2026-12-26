@@ -6,7 +6,11 @@
 ;;; by constructing a capability elsewhere — this GF is the only public path.
 
 (defvar *policy-chain* nil
-  "Dynamically bound POLICY-CHAIN, or NIL for no interceptors.")
+  "Dynamically bound POLICY-CHAIN, or NIL for no interceptors. A KSAR carries
+it to its worker thread (*KSAR-DYNAMIC-VARIABLES*); other threads you start
+yourself see only the global value.")
+
+(pushnew '*policy-chain* blackboard-protocol:*ksar-dynamic-variables*)
 
 (defclass interceptor ()
   ((name :initarg :name :reader interceptor-name :initform nil)))
@@ -72,7 +76,8 @@ DECISION behind KIND (POLICY-EXPLAIN, POLICY-PROOF-TEXT, DECISION-WHY-NOT).")))
   ((interceptors :initarg :interceptors :accessor policy-chain-interceptors
                  :initform nil)
    (mode :initarg :mode :accessor policy-chain-mode :initform :enforce)
-   (log :initform nil :accessor policy-chain-log)))
+   (log :initform nil :accessor policy-chain-log)
+   (log-lock :initform (%make-cap-lock "policy-chain-log") :reader %policy-chain-log-lock)))
 
 (defun make-policy-chain (&key interceptors (mode :enforce))
   (check-type mode (member :log-only :enforce))
@@ -107,7 +112,9 @@ DECISION behind KIND (POLICY-EXPLAIN, POLICY-PROOF-TEXT, DECISION-WHY-NOT).")))
 
 (defun %record-decision (chain invocation decision)
   (push decision (invocation-decisions invocation))
-  (push decision (policy-chain-log chain))
+  ;; Workers share the chain.
+  (bt2:with-lock-held ((%policy-chain-log-lock chain))
+    (push decision (policy-chain-log chain)))
   decision)
 
 (defun %signal-denied (invocation decision proceed)

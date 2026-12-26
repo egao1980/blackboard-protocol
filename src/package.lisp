@@ -108,6 +108,7 @@
    #:get-ks
    #:list-ks
    #:blackboard-errors
-   #:*blackboard-error-limit*))
+   #:*blackboard-error-limit*
+   #:*ksar-dynamic-variables*))
 
 (in-package #:blackboard-protocol)

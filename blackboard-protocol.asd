@@ -1,5 +1,5 @@
 (defsystem "blackboard-protocol"
-  :version "0.4.0"
+  :version "0.5.0"
   :description "AI-agnostic KSAR blackboard + COW workspaces for cl-stack"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -31,6 +31,7 @@
                (:file "capability-package")
                (:file "capability-test")
                (:file "policy-test")
+               (:file "refusal-test")
                (:file "threshold-policy-test")
                (:file "coding-agent-test"))
   :perform (test-op (o c)

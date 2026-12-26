@@ -21,6 +21,26 @@
    (priority :initarg :priority :accessor watcher-priority :initform 0)
    (one-shot-p :initarg :one-shot-p :accessor watcher-one-shot-p :initform nil)))
 
+;;; KSAR handlers run on worker threads, which see only the global values of
+;;; special variables. A KSAR carries the declared ones to its worker.
+
+(defvar *ksar-dynamic-variables* '()
+  "Symbols of the special variables a KSAR carries to its worker thread. A
+library adds its own with PUSHNEW at load time. The worker binds each to the
+value it had where the KSAR was queued, else to the value where the KSAR it
+continues was queued, else to the value where the scheduler was started. NIL
+counts as no value.")
+
+(defun %dynamic-values ()
+  "Alist (symbol . value) of the non-NIL *KSAR-DYNAMIC-VARIABLES*, as bound here."
+  (loop for symbol in *ksar-dynamic-variables*
+        for value = (and (boundp symbol) (symbol-value symbol))
+        when value collect (cons symbol value)))
+
+(defun %merge-dynamic-values (values defaults)
+  "VALUES, plus the entries of DEFAULTS for symbols VALUES does not have."
+  (append values (remove-if (lambda (entry) (assoc (car entry) values)) defaults)))
+
 (defclass ksar ()
   ((id :initarg :id :accessor ksar-id)
    (watcher-id :initarg :watcher-id :accessor ksar-watcher-id :initform nil)
@@ -32,7 +52,8 @@
    (context :initarg :context :accessor ksar-context :initform nil)
    (status :initarg :status :accessor ksar-status :initform :pending)
    (step :initarg :step :accessor ksar-step :initform 0)
-   (continuation :initarg :continuation :accessor ksar-continuation :initform nil)))
+   (continuation :initarg :continuation :accessor ksar-continuation :initform nil)
+   (dynamic-values :initform (%dynamic-values) :accessor ksar-dynamic-values)))
 
 (defun make-ksar (&rest initargs)
   (apply #'make-instance 'ksar
@@ -249,6 +270,8 @@
 
 (defmethod enqueue-ksar ((bb blackboard) ksar)
   (let ((root (find-root-bb bb)))
+    (setf (ksar-dynamic-values ksar)
+          (%merge-dynamic-values (%dynamic-values) (ksar-dynamic-values ksar)))
     (bt2:with-lock-held ((bb-agenda-lock root))
       (pqueue-push (bb-agenda root) ksar)
       (bt2:condition-notify (bb-agenda-cv root))
