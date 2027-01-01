@@ -160,27 +160,32 @@ counts as no value.")
 (defgeneric list-sections (bb))
 (defgeneric section-bound-p (bb key))
 
-(defgeneric update-sections (bb function)
+(defgeneric update-sections (bb update)
   (:documentation
    "Read, write and remove several sections of BB as one step.
 
-    FUNCTION is called once with an update object, while the lock of BB is
-    held. READ-SECTION, SECTION-BOUND-P, LIST-SECTIONS, WRITE-SECTION and
-    REMOVE-SECTION on that object read the board with the update's own writes
-    on top, and stage writes and removals. When FUNCTION returns, the
-    section-write interceptors see the staged changes and then all of them are
-    committed together; UPDATE-SECTIONS returns FUNCTION's values. A non-local
-    exit from FUNCTION or from an interceptor commits nothing.
+    UPDATE is a function, called once with an update object, while the lock of
+    BB is held. READ-SECTION, SECTION-BOUND-P, LIST-SECTIONS, WRITE-SECTION
+    and REMOVE-SECTION on that object read the board with the update's own
+    writes on top, and stage writes and removals. When the function returns,
+    the section-write interceptors see the staged changes and then all of them
+    are committed together; UPDATE-SECTIONS returns the function's values. A
+    non-local exit from the function or from an interceptor commits nothing.
+
+    Or UPDATE is a list of changes, (:WRITE key value) and (:REMOVE key),
+    staged in that order; UPDATE-SECTIONS returns T. A malformed change
+    signals BLACKBOARD-ERROR and nothing is written. This form also fits a
+    board in another process, which cannot be given a function.
 
     No other thread reads or writes BB between the first read and the commit.
     After the lock is released, each watcher that requires a changed section
     (and has all its sections bound) fires once, with the first changed
     section it requires as the triggered key and a context read at the commit.
 
-    Inside FUNCTION use only the update object, which is valid until FUNCTION
-    returns. A write to BB itself from inside its update signals
+    Inside the function use only the update object, which is valid until the
+    function returns. A write to BB itself from inside its update signals
     BLACKBOARD-ERROR; a read of BB itself blocks or fails, as the
-    implementation's lock does. Keep FUNCTION short: it holds the board.
+    implementation's lock does. Keep the function short: it holds the board.
     On a workspace board the update holds that board's lock only."))
 
 (defmethod read-section ((bb blackboard) key &key default)
@@ -243,6 +248,12 @@ counts as no value.")
   (value nil :read-only t)
   (old-value nil :read-only t)
   (old-bound-p nil :read-only t))
+
+(defun make-section-change (kind key &key value old-value old-bound-p)
+  "A SECTION-CHANGE, for code that reports changes this board did not make:
+   a stand-in for a board in another process, a test."
+  (check-type kind (member :write :remove))
+  (%make-section-change kind key value old-value old-bound-p))
 
 (define-condition section-write-refused (blackboard-error)
   ((changes :initarg :changes :initform nil
@@ -381,6 +392,25 @@ counts as no value.")
           when (%claim-watcher bb w)
             do (enqueue-from-watcher bb w triggered-key context))
     (values-list results)))
+
+(defun %check-listed-change (change)
+  (unless (and (consp change)
+               (listp (rest change))
+               (null (cdr (last change)))
+               (case (first change)
+                 (:write (= 3 (length change)))
+                 (:remove (= 2 (length change)))))
+    (error 'blackboard-error
+           :message "a listed change is (:write key value) or (:remove key)")))
+
+(defmethod update-sections ((bb blackboard) (changes list))
+  (mapc #'%check-listed-change changes)
+  (update-sections bb (lambda (update)
+                        (loop for (kind key value) in changes
+                              do (if (eq kind :write)
+                                     (write-section update key value)
+                                     (remove-section update key)))
+                        t)))
 
 ;;; --- section-write interceptors ---------------------------------------------
 

@@ -121,6 +121,7 @@
    #:section-change-old-value
    #:section-change-old-bound-p
    #:section-write-refused
-   #:section-write-refused-changes))
+   #:section-write-refused-changes
+   #:make-section-change))
 
 (in-package #:blackboard-protocol)
