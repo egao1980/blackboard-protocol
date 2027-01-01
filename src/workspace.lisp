@@ -121,6 +121,21 @@
                (cow-overrides cow)))
     (values (nreverse pairs) removed)))
 
+(defgeneric workspace-changes (ws)
+  (:documentation
+   "What workspace WS itself changed, a list of (:WRITE key value) and (:REMOVE
+    key), read at one moment and in no order. Inherited sections are not in it, a
+    write of the value the parent has is. It is the list UPDATE-SECTIONS takes, for
+    a caller that merges by rules of its own."))
+
+(defmethod workspace-changes ((ws workspace))
+  (multiple-value-bind (pairs removed)
+      (%workspace-overrides (workspace-blackboard ws))
+    (nconc (loop for (key . value) in pairs
+                 collect (list :write key value))
+           (loop for key in removed
+                 collect (list :remove key)))))
+
 (defun %resolve-merge-conflicts (parent pairs)
   "Outside PARENT's lock: for each pair a list (KEY SEEN SEEN-BOUND-P DECISION),
    where SEEN is the parent's value the decision was made against and

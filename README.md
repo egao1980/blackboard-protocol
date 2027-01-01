@@ -49,6 +49,8 @@ Inside the function use only the update object: a write to the board itself sign
 
 `update-sections` also takes the changes as a list (0.7.0), `((:write key value) (:remove key))`: one update, returns `T`. A board in another process cannot be given a function, so this form works on a local board and on the remote one of [`blackboard-wire`](https://github.com/egao1980/blackboard-wire).
 
+**What a workspace changed** (0.9.0): `(workspace-changes ws)` is the same kind of list, the workspace's own writes and removals without what it inherits, for a caller that merges by rules of its own.
+
 **Section-write interceptors** (0.6.0): `(add-section-write-interceptor bb id function)` has `function` see every write and removal on the board and its workspaces before it is committed, as `(function board changes)`, once per update, with one `section-change` per section (`section-change-kind` `:write` or `:remove`, `-key`, `-value`, `-old-value`, `-old-bound-p`; `make-section-change` makes one, 0.7.0). It refuses by a non-local exit, usually `(error 'section-write-refused :changes … :message …)`: then no section changes and no watcher fires. Interceptors run in the order added, under the board's lock, so they must be quick and must not touch the board. `remove-section-write-interceptor`, `list-section-write-interceptors`.
 
 With `blackboard-journal` 0.1.0 a direct `update-sections` is not journaled, and a merge is journaled as the merge event alone (replay redoes it); `write-section` and `remove-section` are journaled as before.
@@ -57,7 +59,7 @@ With `blackboard-journal` 0.1.0 a direct `update-sections` is not journaled, and
 
 Board persistence is [`blackboard-journal`](https://github.com/egao1980/blackboard-journal) — not a slash system here.
 
-OCI: `ghcr.io/egao1980/cl-systems/blackboard-protocol:0.8.0` · `capability-protocol:0.6.1` (colocated; publish both). No own 0.3.0: that tag holds an old capability-protocol image. Cookbook: [cl-stack/docs/cookbooks/blackboard.md](https://github.com/egao1980/cl-stack/blob/main/docs/cookbooks/blackboard.md).
+OCI: `ghcr.io/egao1980/cl-systems/blackboard-protocol:0.9.0` · `capability-protocol:0.6.1` (colocated; publish both). No own 0.3.0: that tag holds an old capability-protocol image. Cookbook: [cl-stack/docs/cookbooks/blackboard.md](https://github.com/egao1980/cl-stack/blob/main/docs/cookbooks/blackboard.md).
 
 Policy: bind `*policy-chain*` around `invoke-operation` (ordered pre/post interceptors; `log-only` → `enforce`). `invoke-operation` runs only operations the capability declares (`capability-operations`); anything else is `unknown-operation` before any interceptor sees it. Interceptors see only calls made through `invoke-operation`: calling an operation generic function directly skips the chain. An `:ask` decision signals `policy-ask`; answer it with `continue`, `use-value` or `decline`. Unanswered, it is denied (`policy-denied`) in `:enforce` mode and proceeds in `:log-only` mode.
 

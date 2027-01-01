@@ -123,6 +123,7 @@
    #:section-write-refused
    #:section-write-refused-changes
    #:make-section-change
-   #:blackboard-ksar-chooser))
+   #:blackboard-ksar-chooser
+   #:workspace-changes))
 
 (in-package #:blackboard-protocol)
