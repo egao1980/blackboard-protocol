@@ -1,9 +1,9 @@
 (defsystem "capability-protocol"
-  :version "0.6.0"
+  :version "0.6.1"
   :description "CLOS capability protocol: defcapability / defcatalogue + policy interceptors"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "blackboard-protocol" "0.5.0")
+  :depends-on ((:version "blackboard-protocol" "0.6.0")
                (:version "policy-protocol" "0.5.0")
                (:version "logic-protocol" "0.6.0")
                (:version "logic-backend-datalog" "0.6.0"))

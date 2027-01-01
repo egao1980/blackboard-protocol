@@ -38,48 +38,45 @@
 
 (defmethod %lookup-section ((bb cow-blackboard) key)
   (bt2:with-lock-held ((blackboard-lock bb))
-    (multiple-value-bind (val found) (gethash key (cow-overrides bb))
-      (cond ((not found) (%lookup-section (cow-parent bb) key))
-            ((eq val *cow-removed*) (values nil nil))
-            (t (values val t))))))
+    (%lookup-held bb key)))
 
-(defmethod write-section ((bb cow-blackboard) key value &key merge-fn)
-  (let ((old nil)
-        (found nil)
-        (new-val nil)
-        (changed-p nil))
-    (bt2:with-lock-held ((blackboard-lock bb))
-      ;; Effective value: local override, else inherited (child -> parent
-      ;; lock order, as in READ-SECTION).
-      (multiple-value-setq (old found) (gethash key (cow-overrides bb)))
-      (cond ((not found)
-             (multiple-value-setq (old found) (%lookup-section (cow-parent bb) key)))
-            ((eq old *cow-removed*)
-             (setf old nil found nil)))
-      (multiple-value-setq (new-val changed-p)
-        (%merged-write old found value merge-fn))
-      (setf (gethash key (cow-overrides bb)) new-val))
-    (when changed-p
-      (check-watchers-and-enqueue bb key))
-    new-val))
+(defmethod %lookup-held ((bb cow-blackboard) key)
+  ;; Local override, else inherited (child -> parent lock order, as in
+  ;; READ-SECTION).
+  (multiple-value-bind (val found) (gethash key (cow-overrides bb))
+    (cond ((not found) (%lookup-section (cow-parent bb) key))
+          ((eq val *cow-removed*) (values nil nil))
+          (t (values val t)))))
 
-(defmethod remove-section ((bb cow-blackboard) key)
-  (bt2:with-lock-held ((blackboard-lock bb))
-    (setf (gethash key (cow-overrides bb)) *cow-removed*))
-  key)
+(defmethod %store-held ((bb cow-blackboard) key value)
+  (setf (gethash key (cow-overrides bb)) value))
 
-(defmethod list-sections ((bb cow-blackboard))
+(defmethod %remove-held ((bb cow-blackboard) key)
+  (setf (gethash key (cow-overrides bb)) *cow-removed*))
+
+(defmethod %list-held ((bb cow-blackboard))
   (let ((keys (list-sections (cow-parent bb))))
-    (bt2:with-lock-held ((blackboard-lock bb))
-      (maphash (lambda (k v)
-                 (if (eq v *cow-removed*)
-                     (setf keys (delete k keys))
-                     (pushnew k keys)))
-               (cow-overrides bb)))
+    (maphash (lambda (k v)
+               (if (eq v *cow-removed*)
+                   (setf keys (delete k keys))
+                   (pushnew k keys)))
+             (cow-overrides bb))
     keys))
 
 (defgeneric fork-workspace (bb name &key parent max-steps))
-(defgeneric merge-workspace (ws &key strategy))
+(defgeneric merge-workspace (ws &key strategy)
+  (:documentation
+   "Apply the writes and removals of workspace WS to its parent board as one
+    UPDATE-SECTIONS: all of them or none, the parent's watchers fire once
+    each, and the section-write interceptors see one update.
+
+    STRATEGY is :OVERWRITE (default), :UNION or :FAIL-ON-CONFLICT. With
+    :FAIL-ON-CONFLICT a section bound to another value in the parent signals
+    WORKSPACE-MERGE-CONFLICT with the restarts USE-PARENT, USE-CHILD and
+    USE-VALUE; the handler runs outside the parent's lock and may read the
+    parent. An answer is committed only while the parent still has the value
+    the conflict showed; if it moved, the conflicts are raised again.
+    A non-local exit merges nothing and leaves WS as it was."))
 (defgeneric discard-workspace (ws))
 (defgeneric cancel-workspace (ws &key reason))
 (defgeneric list-workspaces (bb &key status))
@@ -112,70 +109,93 @@
        out))
     (t parent-val)))
 
-(defun %merge-pairs (ws strategy)
-  (let* ((cow (workspace-blackboard ws))
-         (parent (cow-parent cow))
-         (pairs nil)
-         (removed nil))
+(defun %workspace-overrides (cow)
+  "(values PAIRS REMOVED): the (key . value) writes and the removed keys of COW."
+  (let ((pairs nil)
+        (removed nil))
     (bt2:with-lock-held ((blackboard-lock cow))
       (maphash (lambda (k v)
                  (if (eq v *cow-removed*)
                      (push k removed)
                      (push (cons k v) pairs)))
                (cow-overrides cow)))
-    (dolist (key removed)
-      (remove-section parent key))
-    (ecase strategy
-      (:overwrite
-       (dolist (pair (nreverse pairs))
-         (write-section parent (car pair) (cdr pair))))
-      (:union
-       (dolist (pair (nreverse pairs))
-         (let ((key (car pair))
-               (child (cdr pair)))
-           (if (section-bound-p parent key)
-               (let ((pv (read-section parent key)))
-                 (unless (equal pv child)
-                   (write-section parent key (%union-values pv child))))
-               (write-section parent key child)))))
-      (:fail-on-conflict
-       (let ((resolved nil))
-         (dolist (pair pairs)
-           (let* ((key (car pair))
-                  (child (cdr pair))
-                  (parent-val (and (section-bound-p parent key)
-                                   (read-section parent key))))
-             (if (and (section-bound-p parent key)
-                      (not (equal parent-val child)))
-                 (let ((decision
-                         (restart-case
-                             (error 'workspace-merge-conflict
-                                    :key key
-                                    :parent-value parent-val
-                                    :child-value child)
-                           (use-parent ()
-                             :report "Keep the parent value"
-                             :parent)
-                           (use-child ()
-                             :report "Overwrite with the child value"
-                             :child)
-                           (use-value (value)
-                             :report "Use a supplied section value"
-                             (cons :value value)))))
-                   (push (list key child decision) resolved))
-                 (push (list key child (cons :value child)) resolved))))
-         (dolist (item (nreverse resolved))
-           (destructuring-bind (key child decision) item
-             (let ((value (cond
-                            ((eq decision :parent) nil)
-                            ((eq decision :child) child)
-                            ((and (consp decision) (eq (car decision) :value))
-                             (cdr decision))
-                            (t child))))
-               (when (and (not (eq decision :parent))
-                          (not (and (section-bound-p parent key)
-                                    (equal (read-section parent key) value))))
-                 (write-section parent key value))))))))
+    (values (nreverse pairs) removed)))
+
+(defun %resolve-merge-conflicts (parent pairs)
+  "Outside PARENT's lock: for each pair a list (KEY SEEN SEEN-BOUND-P DECISION),
+   where SEEN is the parent's value the decision was made against and
+   DECISION is :PARENT (leave it) or (:VALUE . value-to-write)."
+  (loop for (key . child) in pairs
+        collect (multiple-value-bind (seen bound) (%lookup-section parent key)
+                  (list key seen bound
+                        (if (and bound (not (equal seen child)))
+                            (restart-case
+                                (error 'workspace-merge-conflict
+                                       :key key
+                                       :parent-value seen
+                                       :child-value child)
+                              (use-parent ()
+                                :report "Keep the parent value"
+                                :parent)
+                              (use-child ()
+                                :report "Overwrite with the child value"
+                                (cons :value child))
+                              (use-value (value)
+                                :report "Use a supplied section value"
+                                (cons :value value)))
+                            (cons :value child))))))
+
+(defun %commit-resolved-merge (parent plan removed)
+  "Commit PLAN (from %RESOLVE-MERGE-CONFLICTS) and REMOVED as one update.
+   True when done; NIL, with nothing written, when PARENT no longer has a
+   value a decision was made against."
+  (update-sections
+   parent
+   (lambda (update)
+     (flet ((currentp (item)
+              (destructuring-bind (key seen bound decision) item
+                (declare (ignore decision))
+                (multiple-value-bind (now now-bound) (%update-lookup update key)
+                  (and (eq (and bound t) (and now-bound t))
+                       (equal seen now))))))
+       (when (every #'currentp plan)
+         (dolist (key removed)
+           (remove-section update key))
+         (loop for (key nil nil decision) in plan
+               unless (eq decision :parent)
+                 do (write-section update key (cdr decision)))
+         t)))))
+
+(defun %merge-pairs (ws strategy)
+  (let* ((cow (workspace-blackboard ws))
+         (parent (cow-parent cow)))
+    ;; The child's lock is released before the parent's is taken: readers go
+    ;; child -> parent.
+    (multiple-value-bind (pairs removed) (%workspace-overrides cow)
+      (ecase strategy
+        (:overwrite
+         (update-sections
+          parent
+          (lambda (update)
+            (dolist (key removed)
+              (remove-section update key))
+            (loop for (key . child) in pairs
+                  do (write-section update key child)))))
+        (:union
+         (update-sections
+          parent
+          (lambda (update)
+            (dolist (key removed)
+              (remove-section update key))
+            (loop for (key . child) in pairs
+                  do (multiple-value-bind (parent-val bound) (%update-lookup update key)
+                       (cond ((not bound)
+                              (write-section update key child))
+                             ((not (equal parent-val child))
+                              (write-section update key (%union-values parent-val child)))))))))
+        (:fail-on-conflict
+         (loop for plan = (%resolve-merge-conflicts parent pairs)
+               until (%commit-resolved-merge parent plan removed)))))
     ws))
 
 (defmethod merge-workspace ((ws workspace) &key (strategy :overwrite))
@@ -203,7 +223,8 @@
         (clrhash (cow-overrides cow)))
       (bt2:with-lock-held ((bb-watchers-lock cow))
         (clrhash (bb-watchers cow))
-        (setf (bb-watchers-order cow) nil)))
+        (setf (bb-watchers-order cow) nil)
+        (%refresh-watcher-list-held cow)))
     (bt2:with-lock-held ((blackboard-lock root))
       (remhash (workspace-name ws) (blackboard-workspaces root)))
     (setf (workspace-status ws) :discarded)

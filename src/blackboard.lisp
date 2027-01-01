@@ -110,7 +110,14 @@ counts as no value.")
    (ks-registry :initform (make-hash-table :test 'equal) :accessor blackboard-ks-registry)
    (watchers :initform (make-hash-table :test 'eq) :accessor bb-watchers)
    (watchers-order :initform nil :accessor bb-watchers-order)
+   ;; The watchers in order, as a list that is replaced, never changed: an
+   ;; update reads it under the board lock without the watchers lock.
+   (watcher-list :initform nil :accessor bb-watcher-list)
    (watchers-lock :initform (make-bb-lock "bb-watchers") :reader bb-watchers-lock)
+   ;; Alist (id . function) in order, used on the root only; replaced, never
+   ;; changed (guarded by watchers-lock for writers).
+   (section-write-interceptors :initform nil
+                               :accessor bb-section-write-interceptors)
    (agenda :initform (make-pqueue) :accessor bb-agenda)
    (agenda-lock :initform (make-bb-lock "bb-agenda") :reader bb-agenda-lock)
    (agenda-cv :initform (make-bb-cv "bb-agenda-cv")
@@ -135,10 +142,46 @@ counts as no value.")
   (make-instance 'blackboard :max-concurrency max-concurrency))
 
 (defgeneric read-section (bb key &key default))
-(defgeneric write-section (bb key value &key merge-fn))
-(defgeneric remove-section (bb key))
+(defgeneric write-section (bb key value &key merge-fn)
+  (:documentation
+   "Bind section KEY of BB to VALUE and return the value stored. One write is
+    one UPDATE-SECTIONS: atomic, seen by the section-write interceptors, and
+    watchers fire only when the value changed (binding an absent key, even to
+    NIL, is a change; an EQUAL rewrite is not).
+
+    MERGE-FN, a function of the old and the new value, gives the value to
+    store when KEY is bound. It is not called for an unbound KEY: there is no
+    old value to merge onto, and VALUE is stored as it is."))
+(defgeneric remove-section (bb key)
+  (:documentation
+   "Unbind section KEY of BB and return KEY. One removal is one
+    UPDATE-SECTIONS: seen by the section-write interceptors, also when KEY was
+    not bound. A removal fires no watcher."))
 (defgeneric list-sections (bb))
 (defgeneric section-bound-p (bb key))
+
+(defgeneric update-sections (bb function)
+  (:documentation
+   "Read, write and remove several sections of BB as one step.
+
+    FUNCTION is called once with an update object, while the lock of BB is
+    held. READ-SECTION, SECTION-BOUND-P, LIST-SECTIONS, WRITE-SECTION and
+    REMOVE-SECTION on that object read the board with the update's own writes
+    on top, and stage writes and removals. When FUNCTION returns, the
+    section-write interceptors see the staged changes and then all of them are
+    committed together; UPDATE-SECTIONS returns FUNCTION's values. A non-local
+    exit from FUNCTION or from an interceptor commits nothing.
+
+    No other thread reads or writes BB between the first read and the commit.
+    After the lock is released, each watcher that requires a changed section
+    (and has all its sections bound) fires once, with the first changed
+    section it requires as the triggered key and a context read at the commit.
+
+    Inside FUNCTION use only the update object, which is valid until FUNCTION
+    returns. A write to BB itself from inside its update signals
+    BLACKBOARD-ERROR; a read of BB itself blocks or fails, as the
+    implementation's lock does. Keep FUNCTION short: it holds the board.
+    On a workspace board the update holds that board's lock only."))
 
 (defmethod read-section ((bb blackboard) key &key default)
   (bt2:with-lock-held ((blackboard-lock bb))
@@ -163,29 +206,232 @@ counts as no value.")
   (let ((new-val (if (and merge-fn found) (funcall merge-fn old value) value)))
     (values new-val (or (not found) (not (equal old new-val))))))
 
-(defmethod write-section ((bb blackboard) key value &key merge-fn)
-  (let ((old nil)
-        (found nil)
-        (new-val nil)
-        (changed-p nil))
+;;; --- update-sections ---------------------------------------------------------
+;;;
+;;; The %...-HELD generics are the board's storage as seen by a thread that
+;;; holds (BLACKBOARD-LOCK BB). A workspace board has its own methods.
+
+(defgeneric %lookup-held (bb key)
+  (:documentation "Effective (values VALUE PRESENT-P) of KEY; BB's lock is held.")
+  (:method ((bb blackboard) key)
+    (gethash key (blackboard-sections bb))))
+
+(defgeneric %store-held (bb key value)
+  (:method ((bb blackboard) key value)
+    (setf (gethash key (blackboard-sections bb)) value)))
+
+(defgeneric %remove-held (bb key)
+  (:method ((bb blackboard) key)
+    (remhash key (blackboard-sections bb))))
+
+(defgeneric %list-held (bb)
+  (:documentation "Fresh list of the bound keys; BB's lock is held.")
+  (:method ((bb blackboard))
+    (loop for k being the hash-keys of (blackboard-sections bb)
+          collect k)))
+
+(defstruct (section-change
+            (:constructor %make-section-change
+                          (kind key value old-value old-bound-p))
+            (:copier nil)
+            (:predicate nil))
+  "What one update does to one section, as a section-write interceptor sees
+   it. KIND is :WRITE or :REMOVE; VALUE is the value to be stored (NIL for a
+   removal); OLD-VALUE and OLD-BOUND-P are the section before the update."
+  (kind :write :type (member :write :remove) :read-only t)
+  (key nil :read-only t)
+  (value nil :read-only t)
+  (old-value nil :read-only t)
+  (old-bound-p nil :read-only t))
+
+(define-condition section-write-refused (blackboard-error)
+  ((changes :initarg :changes :initform nil
+            :reader section-write-refused-changes))
+  (:documentation
+   "For a section-write interceptor to signal when it refuses an update.
+    CHANGES are the SECTION-CHANGE objects it objects to. No restart: the
+    update is not committed.")
+  (:report (lambda (c s)
+             (format s "Section write refused~@[ (~{~S~^, ~})~]~@[: ~A~]"
+                     (mapcar #'section-change-key
+                             (section-write-refused-changes c))
+                     (blackboard-error-message c)))))
+
+(defvar *section-removed* (make-symbol "REMOVED")
+  "Staged value of a section an update removes.")
+
+(defvar *boards-in-update* nil
+  "The boards this thread is inside an UPDATE-SECTIONS of.")
+
+(defclass section-update ()
+  ((blackboard :initarg :blackboard :reader section-update-blackboard)
+   ;; Alist (key . value-or-*section-removed*), last staged key first.
+   (staged :initform nil :accessor section-update-staged))
+  (:documentation "The object UPDATE-SECTIONS passes to its function."))
+
+(defun %update-lookup (update key)
+  "(values VALUE PRESENT-P) of KEY as UPDATE sees it."
+  (let ((entry (assoc key (section-update-staged update) :test #'eq)))
+    (cond ((null entry)
+           (%lookup-held (section-update-blackboard update) key))
+          ((eq (cdr entry) *section-removed*) (values nil nil))
+          (t (values (cdr entry) t)))))
+
+(defun %update-stage (update key value)
+  (let ((entry (assoc key (section-update-staged update) :test #'eq)))
+    (if entry
+        (setf (cdr entry) value)
+        (push (cons key value) (section-update-staged update)))
+    value))
+
+(defmethod read-section ((update section-update) key &key default)
+  (multiple-value-bind (value found) (%update-lookup update key)
+    (if found value default)))
+
+(defmethod section-bound-p ((update section-update) key)
+  (nth-value 1 (%update-lookup update key)))
+
+(defmethod write-section ((update section-update) key value &key merge-fn)
+  (multiple-value-bind (old found) (%update-lookup update key)
+    (%update-stage update key (%merged-write old found value merge-fn))))
+
+(defmethod remove-section ((update section-update) key)
+  (%update-stage update key *section-removed*)
+  key)
+
+(defmethod list-sections ((update section-update))
+  (let ((keys (%list-held (section-update-blackboard update))))
+    (loop for (key . value) in (section-update-staged update)
+          do (if (eq value *section-removed*)
+                 (setf keys (delete key keys))
+                 (pushnew key keys)))
+    keys))
+
+(defun %update-changes (update)
+  "The staged work of UPDATE as SECTION-CHANGE objects, first staged key first."
+  (let ((bb (section-update-blackboard update)))
+    (loop for (key . value) in (reverse (section-update-staged update))
+          collect (multiple-value-bind (old found) (%lookup-held bb key)
+                    (if (eq value *section-removed*)
+                        (%make-section-change :remove key nil old found)
+                        (%make-section-change :write key value old found))))))
+
+(defun %section-change-changed-p (change)
+  "True when CHANGE is a write watchers fire for."
+  (and (eq (section-change-kind change) :write)
+       (or (not (section-change-old-bound-p change))
+           (not (equal (section-change-old-value change)
+                       (section-change-value change))))))
+
+(defun %watcher-context-held (bb requires)
+  "(values CONTEXT ALL-PRESENT-P) for REQUIRES; BB's lock is held."
+  (let ((all-present t))
+    (values (loop for key in requires
+                  collect (multiple-value-bind (value found) (%lookup-held bb key)
+                            (unless found (setf all-present nil))
+                            (cons key value)))
+            all-present)))
+
+(defun %commit-changes (bb changes)
+  "Store CHANGES; BB's lock is held. Returns the watchers to fire as a list
+   of (WATCHER TRIGGERED-KEY CONTEXT), in watcher order."
+  (dolist (change changes)
+    (if (eq (section-change-kind change) :remove)
+        (%remove-held bb (section-change-key change))
+        (%store-held bb (section-change-key change) (section-change-value change))))
+  (let ((changed-keys (mapcar #'section-change-key
+                              (remove-if-not #'%section-change-changed-p changes))))
+    (when changed-keys
+      (loop for w in (bb-watcher-list bb)
+            for requires = (watcher-requires w)
+            for triggered-key = (find-if (lambda (key) (member key requires :test #'eq))
+                                         changed-keys)
+            when triggered-key
+              append (multiple-value-bind (context all-present)
+                         (%watcher-context-held bb requires)
+                       (and all-present
+                            (list (list w triggered-key context))))))))
+
+(defun %claim-watcher (bb w)
+  "True when W may fire now. A one-shot watcher is removed here, so that it
+   fires for one update only."
+  (or (not (watcher-one-shot-p w))
+      (bt2:with-lock-held ((bb-watchers-lock bb))
+        (when (eq w (gethash (watcher-id w) (bb-watchers bb)))
+          (%remove-watcher-held bb (watcher-id w))
+          t))))
+
+(defmethod update-sections ((bb blackboard) function)
+  (when (member bb *boards-in-update* :test #'eq)
+    (error 'blackboard-error
+           :message "a board is written inside its own update; use the update object"))
+  (let ((results nil)
+        (firing nil))
     (bt2:with-lock-held ((blackboard-lock bb))
-      (multiple-value-setq (old found) (gethash key (blackboard-sections bb)))
-      (multiple-value-setq (new-val changed-p)
-        (%merged-write old found value merge-fn))
-      (setf (gethash key (blackboard-sections bb)) new-val))
-    (when changed-p
-      (check-watchers-and-enqueue bb key))
-    new-val))
+      (let* ((*boards-in-update* (cons bb *boards-in-update*))
+             (update (make-instance 'section-update :blackboard bb)))
+        (setf results (multiple-value-list (funcall function update)))
+        (let ((changes (%update-changes update)))
+          (when changes
+            (loop for (nil . interceptor)
+                    in (bb-section-write-interceptors (find-root-bb bb))
+                  do (funcall interceptor bb changes))
+            (setf firing (%commit-changes bb changes))))))
+    (loop for (w triggered-key context) in firing
+          when (%claim-watcher bb w)
+            do (enqueue-from-watcher bb w triggered-key context))
+    (values-list results)))
+
+;;; --- section-write interceptors ---------------------------------------------
+
+(defun add-section-write-interceptor (bb id function)
+  "Have FUNCTION see every section write and removal on BB's root board and
+   on its workspaces, before it is committed. Returns ID.
+
+   FUNCTION is called as (FUNCTION BOARD CHANGES) once per update
+   (UPDATE-SECTIONS, WRITE-SECTION, REMOVE-SECTION, the commit of
+   MERGE-WORKSPACE): BOARD is the board written, CHANGES a list of
+   SECTION-CHANGE, one per section. It returns to let the update through; it
+   refuses by a non-local exit, usually (error 'section-write-refused ...),
+   and then no section changes and no watcher fires.
+
+   Interceptors run in the order they were added, in the writing thread, with
+   the board's lock held: they must be quick and must not read or write the
+   board (CHANGES has the old and the new values). An ID already there is
+   replaced in place; compare ids with EQL."
+  (check-type function (or function symbol))
+  (let ((root (find-root-bb bb)))
+    (bt2:with-lock-held ((bb-watchers-lock root))
+      (let ((interceptors (bb-section-write-interceptors root)))
+        (setf (bb-section-write-interceptors root)
+              (if (assoc id interceptors)
+                  (loop for entry in interceptors
+                        collect (if (eql id (car entry)) (cons id function) entry))
+                  (append interceptors (list (cons id function))))))))
+  id)
+
+(defun remove-section-write-interceptor (bb id)
+  "Remove the section-write interceptor ID from BB's root. Returns ID."
+  (let ((root (find-root-bb bb)))
+    (bt2:with-lock-held ((bb-watchers-lock root))
+      (setf (bb-section-write-interceptors root)
+            (remove id (bb-section-write-interceptors root) :key #'car))))
+  id)
+
+(defun list-section-write-interceptors (bb)
+  "The ids of the section-write interceptors of BB's root, in call order."
+  (mapcar #'car (bb-section-write-interceptors (find-root-bb bb))))
+
+(defmethod write-section ((bb blackboard) key value &key merge-fn)
+  (update-sections bb (lambda (update)
+                        (write-section update key value :merge-fn merge-fn))))
 
 (defmethod remove-section ((bb blackboard) key)
-  (bt2:with-lock-held ((blackboard-lock bb))
-    (remhash key (blackboard-sections bb)))
-  key)
+  (update-sections bb (lambda (update) (remove-section update key))))
 
 (defmethod list-sections ((bb blackboard))
   (bt2:with-lock-held ((blackboard-lock bb))
-    (loop for k being the hash-keys of (blackboard-sections bb)
-          collect k)))
+    (%list-held bb)))
 
 (defgeneric watch (bb &key id requires handler priority one-shot))
 (defgeneric unwatch (bb id))
@@ -206,7 +452,8 @@ counts as no value.")
 (defun owning-workspace (bb)
   (blackboard-owning-workspace bb))
 
-(defun enqueue-from-watcher (bb w triggered-key)
+(defun enqueue-from-watcher (bb w triggered-key
+                             &optional (context (snapshot-context bb (watcher-requires w))))
   (let ((root (find-root-bb bb))
         (ksar (make-ksar :watcher-id (watcher-id w)
                          :workspace (owning-workspace bb)
@@ -214,9 +461,20 @@ counts as no value.")
                          :handler (watcher-handler w)
                          :triggered-key triggered-key
                          :priority (watcher-priority w)
-                         :context (snapshot-context bb (watcher-requires w)))))
+                         :context context)))
     (enqueue-ksar root ksar)
     ksar))
+
+(defun %refresh-watcher-list-held (bb)
+  "Rebuild the list updates read; BB's watchers lock is held."
+  (setf (bb-watcher-list bb)
+        (loop for id in (bb-watchers-order bb)
+              collect (gethash id (bb-watchers bb)))))
+
+(defun %remove-watcher-held (bb id)
+  (remhash id (bb-watchers bb))
+  (setf (bb-watchers-order bb) (delete id (bb-watchers-order bb)))
+  (%refresh-watcher-list-held bb))
 
 (defmethod watch ((bb blackboard) &key id requires handler (priority 0) one-shot)
   (let ((w (%make-watcher :id id :requires requires :handler handler
@@ -225,7 +483,8 @@ counts as no value.")
       (unless (gethash id (bb-watchers bb))
         (setf (bb-watchers-order bb)
               (nconc (bb-watchers-order bb) (list id))))
-      (setf (gethash id (bb-watchers bb)) w))
+      (setf (gethash id (bb-watchers bb)) w)
+      (%refresh-watcher-list-held bb))
     (when (all-requires-present-p bb requires)
       (enqueue-from-watcher bb w :initial)
       (when one-shot
@@ -234,8 +493,7 @@ counts as no value.")
 
 (defmethod unwatch ((bb blackboard) id)
   (bt2:with-lock-held ((bb-watchers-lock bb))
-    (remhash id (bb-watchers bb))
-    (setf (bb-watchers-order bb) (delete id (bb-watchers-order bb)))))
+    (%remove-watcher-held bb id)))
 
 (defmethod get-watcher ((bb blackboard) id)
   (bt2:with-lock-held ((bb-watchers-lock bb))
@@ -245,23 +503,6 @@ counts as no value.")
   (bt2:with-lock-held ((bb-watchers-lock bb))
     (loop for w being the hash-values of (bb-watchers bb)
           collect w)))
-
-(defun check-watchers-and-enqueue (bb triggered-key)
-  (let ((to-fire nil)
-        (to-remove nil))
-    (bt2:with-lock-held ((bb-watchers-lock bb))
-      (dolist (id (copy-list (bb-watchers-order bb)))
-        (let ((w (gethash id (bb-watchers bb))))
-          (when (and w (member triggered-key (watcher-requires w) :test #'eq)
-                     (all-requires-present-p bb (watcher-requires w)))
-            (push w to-fire)
-            (when (watcher-one-shot-p w)
-              (push id to-remove)))))
-      (dolist (id to-remove)
-        (remhash id (bb-watchers bb))
-        (setf (bb-watchers-order bb) (delete id (bb-watchers-order bb)))))
-    (dolist (w (nreverse to-fire))
-      (enqueue-from-watcher bb w triggered-key))))
 
 (defgeneric find-root-bb (bb)
   (:method ((bb blackboard)) bb))

@@ -1,5 +1,5 @@
 (defsystem "blackboard-protocol"
-  :version "0.5.0"
+  :version "0.6.0"
   :description "AI-agnostic KSAR blackboard + COW workspaces for cl-stack"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -24,6 +24,7 @@
   :components ((:file "package")
                (:file "helpers")
                (:file "sections-test")
+               (:file "update-sections-test")
                (:file "watchers-test")
                (:file "workspace-test")
                (:file "scheduler-test")
