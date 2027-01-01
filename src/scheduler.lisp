@@ -54,21 +54,68 @@
           (enqueue-ksar root next))
       next)))
 
-(defun pop-runnable-ksar (root)
+(defgeneric blackboard-ksar-chooser (bb)
+  (:documentation
+   "The function that chooses which pending KSAR of the root of BB runs next, or
+NIL: the one with the highest priority, the oldest of these first.
+
+Whenever a KSAR can be started and more than one could be, the function is
+called with the root and the list of those, in that order, and returns one of
+them. Another value leaves the order of the agenda, and so does an error, which
+is recorded in BLACKBOARD-ERRORS. It is called on the thread of the scheduler,
+one call at a time, with no lock of the board held: it may read and write
+sections, and it must not run the scheduler."))
+
+(defgeneric (setf blackboard-ksar-chooser) (function bb)
+  (:documentation "Have FUNCTION, or NIL for none, choose. See BLACKBOARD-KSAR-CHOOSER."))
+
+(defmethod blackboard-ksar-chooser ((bb blackboard))
+  (%bb-ksar-chooser (find-root-bb bb)))
+
+(defmethod (setf blackboard-ksar-chooser) (function (bb blackboard))
+  (check-type function (or function symbol))
+  (setf (%bb-ksar-chooser (find-root-bb bb)) function))
+
+(defun %runnable-ksars (root)
+  "The queued KSARs of ROOT that could start now, in agenda order. Drops those of
+a stopped workspace. Call it with the agenda lock held."
+  (pqueue-delete-if (bb-agenda root)
+                    (lambda (k) (workspace-stopped-p (ksar-workspace k))))
+  (unless (>= (bb-active-count root) (blackboard-max-concurrency root))
+    (remove-if (lambda (k)
+                 (gethash (ksar-serial-key k) (bb-running-workspaces root)))
+               (pqueue-contents (bb-agenda root)))))
+
+(defun %choose-ksar (root chooser)
+  "What CHOOSER answers for the runnable KSARs of ROOT; NIL when there is no
+choice or it fails."
+  (let ((ksars (bt2:with-lock-held ((bb-agenda-lock root))
+                 (%runnable-ksars root))))
+    (when (rest ksars)
+      (handler-case (funcall chooser root ksars)
+        (error (condition)
+          (record-bb-error root nil condition)
+          nil)))))
+
+(defun %take-ksar (root chosen)
+  "Take CHOSEN from the agenda of ROOT when it can run, else the first KSAR that
+can. NIL when none can."
   (bt2:with-lock-held ((bb-agenda-lock root))
-    (pqueue-delete-if (bb-agenda root)
-                      (lambda (k) (workspace-stopped-p (ksar-workspace k))))
-    (when (>= (bb-active-count root) (blackboard-max-concurrency root))
-      (return-from pop-runnable-ksar nil))
-    (let ((ksar (pqueue-remove
-                 (bb-agenda root)
-                 (lambda (k)
-                   (not (gethash (ksar-serial-key k)
-                                 (bb-running-workspaces root)))))))
+    (let* ((ksars (%runnable-ksars root))
+           (ksar (or (find chosen ksars) (first ksars))))
       (when ksar
+        (pqueue-remove (bb-agenda root) (lambda (k) (eq k ksar)))
         (incf (bb-active-count root))
         (setf (gethash (ksar-serial-key ksar) (bb-running-workspaces root)) t))
       ksar)))
+
+(defun pop-runnable-ksar (root)
+  (let ((chooser (%bb-ksar-chooser root)))
+    (if chooser
+        ;; one dispatch at a time: what was chosen is what is taken
+        (bt2:with-lock-held ((bb-dispatch-lock root))
+          (%take-ksar root (%choose-ksar root chooser)))
+        (%take-ksar root nil))))
 
 (defun release-ksar-slot (root ksar)
   "Drop the running serial slot and publish any stashed continuation.

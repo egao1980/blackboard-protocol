@@ -53,9 +53,11 @@ Inside the function use only the update object: a write to the board itself sign
 
 With `blackboard-journal` 0.1.0 a direct `update-sections` is not journaled, and a merge is journaled as the merge event alone (replay redoes it); `write-section` and `remove-section` are journaled as before.
 
+**Which KSAR runs next** (0.8.0): the one with the highest priority, the oldest of these first. `(setf (blackboard-ksar-chooser bb) function)` has a function decide instead. When a KSAR can start and more than one could, `function` gets the root board and the list of those, in agenda order, and returns one of them. Any other value keeps the agenda order, and so does an error, which goes to `blackboard-errors`. No lock of the board is held, so it may read and write sections; it must not run the scheduler. NIL takes it off.
+
 Board persistence is [`blackboard-journal`](https://github.com/egao1980/blackboard-journal) — not a slash system here.
 
-OCI: `ghcr.io/egao1980/cl-systems/blackboard-protocol:0.7.0` · `capability-protocol:0.6.1` (colocated; publish both). No own 0.3.0: that tag holds an old capability-protocol image. Cookbook: [cl-stack/docs/cookbooks/blackboard.md](https://github.com/egao1980/cl-stack/blob/main/docs/cookbooks/blackboard.md).
+OCI: `ghcr.io/egao1980/cl-systems/blackboard-protocol:0.8.0` · `capability-protocol:0.6.1` (colocated; publish both). No own 0.3.0: that tag holds an old capability-protocol image. Cookbook: [cl-stack/docs/cookbooks/blackboard.md](https://github.com/egao1980/cl-stack/blob/main/docs/cookbooks/blackboard.md).
 
 Policy: bind `*policy-chain*` around `invoke-operation` (ordered pre/post interceptors; `log-only` → `enforce`). `invoke-operation` runs only operations the capability declares (`capability-operations`); anything else is `unknown-operation` before any interceptor sees it. Interceptors see only calls made through `invoke-operation`: calling an operation generic function directly skips the chain. An `:ask` decision signals `policy-ask`; answer it with `continue`, `use-value` or `decline`. Unanswered, it is denied (`policy-denied`) in `:enforce` mode and proceeds in `:log-only` mode.
 

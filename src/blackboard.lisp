@@ -135,6 +135,10 @@ counts as no value.")
    ;; KSAR worker threads not yet joined (guarded by agenda-lock). Lives on
    ;; the root so a drain after a timed-out drain still joins them.
    (worker-threads :initform nil :accessor bb-worker-threads)
+   ;; Which runnable KSAR the scheduler takes, used on the root only; asked
+   ;; with the dispatch lock held and no other.
+   (ksar-chooser :initform nil :accessor %bb-ksar-chooser)
+   (dispatch-lock :initform (make-bb-lock "bb-dispatch") :reader bb-dispatch-lock)
    (errors :initform nil :accessor %bb-errors)
    (owning-workspace :initform nil :accessor blackboard-owning-workspace)))
 

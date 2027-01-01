@@ -122,6 +122,7 @@
    #:section-change-old-bound-p
    #:section-write-refused
    #:section-write-refused-changes
-   #:make-section-change))
+   #:make-section-change
+   #:blackboard-ksar-chooser))
 
 (in-package #:blackboard-protocol)
