@@ -109,6 +109,18 @@
    #:list-ks
    #:blackboard-errors
    #:*blackboard-error-limit*
-   #:*ksar-dynamic-variables*))
+   #:*ksar-dynamic-variables*
+   #:update-sections
+   #:add-section-write-interceptor
+   #:remove-section-write-interceptor
+   #:list-section-write-interceptors
+   #:section-change
+   #:section-change-kind
+   #:section-change-key
+   #:section-change-value
+   #:section-change-old-value
+   #:section-change-old-bound-p
+   #:section-write-refused
+   #:section-write-refused-changes))
 
 (in-package #:blackboard-protocol)
