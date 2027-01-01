@@ -209,6 +209,46 @@
     (ng (section-bound-p bb :a))
     (ng (section-bound-p bb :b))))
 
+(deftest update-sections-with-a-list-of-changes
+  (let ((bb (make-blackboard))
+        (seen nil))
+    (write-section bb :gone 1)
+    (add-section-write-interceptor
+     bb 'log (lambda (board changes)
+               (declare (ignore board))
+               (push (mapcar #'section-change-key changes) seen)))
+    (ok (update-sections bb '((:write :a 1) (:write :b nil) (:remove :gone)
+                              (:write :a 2))))
+    (ok (eql 2 (read-section bb :a)))
+    (ok (section-bound-p bb :b))
+    (ng (section-bound-p bb :gone))
+    ;; One update, each section once.
+    (ok (equal '((:a :b :gone)) seen))
+    (ok (update-sections bb '()))
+    (ok (= 1 (length seen)))))
+
+(deftest-parametrize update-sections-refuses-a-malformed-change
+    ((change)
+     ('(:write :a)) ('(:write :a 1 2)) ('(:remove)) ('(:remove :a 1))
+     ('(:set :a 1)) (:write) ('(:write :a . 1)))
+  (let ((bb (make-blackboard)))
+    (ok (signals (update-sections bb (list '(:write :ok 1) change))
+                 'blackboard-error))
+    (ok (null (list-sections bb)))))
+
+(deftest make-section-change-gives-what-the-readers-read
+  (let ((write (make-section-change :write :a :value 1 :old-value 0
+                                    :old-bound-p t))
+        (remove (make-section-change :remove :b)))
+    (ok (equal '(:write :a 1 0 t)
+               (list (section-change-kind write) (section-change-key write)
+                     (section-change-value write)
+                     (section-change-old-value write)
+                     (section-change-old-bound-p write))))
+    (ok (eq :remove (section-change-kind remove)))
+    (ng (section-change-old-bound-p remove))
+    (ok (signals (make-section-change :set :a) 'type-error))))
+
 ;;; --- section-write interceptors ---------------------------------------------
 
 (defun change-summary (change)
